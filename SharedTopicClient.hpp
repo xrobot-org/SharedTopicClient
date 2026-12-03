@@ -110,7 +110,7 @@ class SharedTopicClient
         // Configuration error: every build type enters the fatal error handler
         libxr_fatal_error(__FILE__, __LINE__, false);
       }
-      const size_t packet_size = topic->data_.payload_size + LibXR::Topic::PACK_BASE_SIZE;
+      const size_t packet_size = topic->payload_size + LibXR::Topic::PACK_BASE_SIZE;
       max_packet_size = LibXR::max(max_packet_size, packet_size);
     }
 
