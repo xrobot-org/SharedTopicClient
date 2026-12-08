@@ -8,3 +8,5 @@ jobs:
     uses: xrobot-org/XRobot/.github/workflows/module-ci.yml@v1
     with:
       template-args: '[]'
+      ctest-regex: '^shared_topic_client$'
+      ctest-timeout: 30

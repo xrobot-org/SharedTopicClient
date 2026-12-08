@@ -10,3 +10,11 @@ file(GLOB MODULE_SHAREDTOPICCLIENT_SRC
 )
 
 target_sources(xr PRIVATE ${MODULE_SHAREDTOPICCLIENT_SRC})
+
+if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(test_shared_topic_client
+        "${CMAKE_CURRENT_LIST_DIR}/test/test_shared_topic_client.cpp"
+    )
+    target_link_libraries(test_shared_topic_client PRIVATE xr)
+    add_test(NAME shared_topic_client COMMAND test_shared_topic_client)
+endif()
