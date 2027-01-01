@@ -95,8 +95,9 @@ class SharedTopicClient
                         {"topic1", {"topic2", "libxr_def_domain"}})
       : uart_(std::addressof(uart)), slots_(slot_count)
   {
-    ASSERT(uart_->write_port_ != nullptr);
-    ASSERT(uart_->write_port_->Writable());
+    auto* write_port = uart_->Write.Port();
+    ASSERT(write_port != nullptr);
+    ASSERT(write_port->Writable());
     ASSERT(topic_configs.size() > 0);
     ASSERT(slot_count > 0);
 
@@ -117,7 +118,7 @@ class SharedTopicClient
       max_packet_size = LibXR::max(max_packet_size, packet_size);
     }
 
-    ASSERT(max_packet_size <= uart_->write_port_->Capacity());
+    ASSERT(max_packet_size <= write_port->Capacity());
 
     // 每个槽的字节数取订阅 Topic 中最大的打包后长度；数据按槽位下标索引同一块缓冲
     // Each slot holds the largest packed subscribed Topic; slot data is indexed in one
@@ -128,7 +129,6 @@ class SharedTopicClient
     tx_callback_ = LibXR::Callback<LibXR::ErrorCode>::Create(
         [](bool in_isr, SharedTopicClient* self, LibXR::ErrorCode status)
         { self->OnWriteDone(in_isr, status); }, this);
-    tx_op_ = LibXR::WriteOperation(tx_callback_);
 
     for (auto config : topic_configs)
     {
@@ -226,7 +226,7 @@ class SharedTopicClient
       const size_t packet_size = slots_.At(slot_index);
       const LibXR::ErrorCode status = uart_->Write(
           LibXR::ConstRawData{buffers_ + slot_index * max_packet_size_, packet_size},
-          tx_op_, in_isr);
+          tx_callback_, in_isr);
       if (status == LibXR::ErrorCode::OK)
       {
         // 数据已拷入 WritePort 的字节队列，槽位立即归还
@@ -260,6 +260,5 @@ class SharedTopicClient
   size_t max_packet_size_ = 0;
   size_t pending_slot_ = INVALID_SLOT;
   LibXR::Callback<LibXR::ErrorCode> tx_callback_;
-  LibXR::WriteOperation tx_op_;
   LibXR::SerializedService tx_service_;
 };
