@@ -12,6 +12,7 @@ depends: []
 #include <memory>
 
 #include "libxr_def.hpp"
+#include "logger.hpp"
 #include "message.hpp"
 #include "serialized_service.hpp"
 #include "slot_pool.hpp"
@@ -34,6 +35,8 @@ depends: []
 class SharedTopicClient
 {
  private:
+  static constexpr size_t INVALID_SLOT = static_cast<size_t>(-1);
+
   struct CallbackInfo
   {
     SharedTopicClient* client;
@@ -92,8 +95,9 @@ class SharedTopicClient
                         {"topic1", {"topic2", "libxr_def_domain"}})
       : uart_(std::addressof(uart)), slots_(slot_count)
   {
-    ASSERT(uart_->write_port_ != nullptr);
-    ASSERT(uart_->write_port_->Writable());
+    auto* write_port = uart_->Write.Port();
+    ASSERT(write_port != nullptr);
+    ASSERT(write_port->Writable());
     ASSERT(topic_configs.size() > 0);
     ASSERT(slot_count > 0);
 
@@ -110,11 +114,11 @@ class SharedTopicClient
         // Configuration error: every build type enters the fatal error handler
         libxr_fatal_error(__FILE__, __LINE__, false);
       }
-      const size_t packet_size = topic->data_.payload_size + LibXR::Topic::PACK_BASE_SIZE;
+      const size_t packet_size = topic->payload_size + LibXR::Topic::PACK_BASE_SIZE;
       max_packet_size = LibXR::max(max_packet_size, packet_size);
     }
 
-    ASSERT(max_packet_size <= uart_->write_port_->Capacity());
+    ASSERT(max_packet_size <= write_port->Capacity());
 
     // 每个槽的字节数取订阅 Topic 中最大的打包后长度；数据按槽位下标索引同一块缓冲
     // Each slot holds the largest packed subscribed Topic; slot data is indexed in one
@@ -122,10 +126,9 @@ class SharedTopicClient
     max_packet_size_ = max_packet_size;
     buffers_ = new uint8_t[static_cast<size_t>(slot_count) * max_packet_size];
 
-    tx_callback_ = LibXR::Callback<LibXR::ErrorCode>::CreateGuarded(
+    tx_callback_ = LibXR::Callback<LibXR::ErrorCode>::Create(
         [](bool in_isr, SharedTopicClient* self, LibXR::ErrorCode status)
         { self->OnWriteDone(in_isr, status); }, this);
-    tx_op_ = LibXR::WriteOperation(tx_callback_);
 
     for (auto config : topic_configs)
     {
@@ -156,13 +159,15 @@ class SharedTopicClient
 
     if (slots_.Acquire(slot_index) != LibXR::ErrorCode::OK)
     {
-      // 没有空槽位：丢弃这条新数据，背压由所有 Topic 共用
-      // No free slot: drop this publication; the back-pressure is shared by all Topics
+      // 没有空槽位：丢弃这条新数据并请求推进发送，背压由所有 Topic 共用
+      // No free slot: drop this publication and kick TX; back-pressure is shared
+      // by all Topics
+      KickTx(in_isr);
       return;
     }
 
     uint8_t* buffer = buffers_ + slot_index * max_packet_size_;
-    ASSERT(packet_size <= max_packet_size_);
+    ASSERT_FROM_CALLBACK(packet_size <= max_packet_size_, in_isr);
     if (LibXR::Topic(info.topic)
             .PackRaw(message.payload, LibXR::RawData(buffer, max_packet_size_),
                      message.timestamp) != LibXR::ErrorCode::OK)
@@ -195,27 +200,56 @@ class SharedTopicClient
   }
 
   /**
-   * @brief 在唯一的消费者中取出一个待发数据包并发送 / Take one ready packet and send
-   *        it in the sole consumer.
+   * @brief 在唯一的消费者中排空待发数据包，直到槽池空或写端口暂不可接纳 / Drain
+   *        ready packets in the sole consumer until the pool is empty or the write
+   *        port is temporarily unable to accept more.
    *
    * @param in_isr 取得执行权的上下文 / Context of the claimer
    */
   void ServiceTx(bool in_isr)
   {
-    size_t slot_index = 0;
-    if (slots_.Take(slot_index) != LibXR::ErrorCode::OK)
+    while (true)
     {
+      size_t slot_index = pending_slot_;
+      if (slot_index == INVALID_SLOT)
+      {
+        if (slots_.Take(slot_index) != LibXR::ErrorCode::OK)
+        {
+          return;
+        }
+      }
+      else
+      {
+        pending_slot_ = INVALID_SLOT;
+      }
+
+      const size_t packet_size = slots_.At(slot_index);
+      const LibXR::ErrorCode status = uart_->Write(
+          LibXR::ConstRawData{buffers_ + slot_index * max_packet_size_, packet_size},
+          tx_callback_, in_isr);
+      if (status == LibXR::ErrorCode::OK)
+      {
+        // 数据已拷入 WritePort 的字节队列，槽位立即归还
+        // The data is already copied into the write port queue, so the slot is
+        // returned right away
+        slots_.Release(slot_index);
+        continue;
+      }
+
+      if (status == LibXR::ErrorCode::FULL || status == LibXR::ErrorCode::BUSY)
+      {
+        // WritePort 暂时满或忙：保留当前槽位，留待写完成或后续发布继续重试
+        // WritePort is temporarily full or busy: retain this slot for the next
+        // write-done or publish kick
+        pending_slot_ = slot_index;
+        return;
+      }
+
+      // 其他写入错误：丢弃这一包并归还槽位
+      // Other write errors: drop this packet and return its slot
+      slots_.Release(slot_index);
       return;
     }
-
-    const size_t packet_size = slots_.At(slot_index);
-    uart_->Write(
-        LibXR::ConstRawData{buffers_ + slot_index * max_packet_size_, packet_size},
-        tx_op_, in_isr);
-    // 数据已拷入 WritePort 的字节队列，槽位立即归还；Write 失败时这一包同样被丢弃
-    // The data is already copied into the write port queue, so the slot is returned
-    // right away; a failed Write drops this packet as well
-    slots_.Release(slot_index);
   }
 
   void OnWriteDone(bool in_isr, LibXR::ErrorCode) { KickTx(in_isr); }
@@ -224,7 +258,7 @@ class SharedTopicClient
   LibXR::SlotPool<size_t> slots_;
   uint8_t* buffers_ = nullptr;
   size_t max_packet_size_ = 0;
+  size_t pending_slot_ = INVALID_SLOT;
   LibXR::Callback<LibXR::ErrorCode> tx_callback_;
-  LibXR::WriteOperation tx_op_;
   LibXR::SerializedService tx_service_;
 };
